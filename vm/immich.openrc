@@ -1,0 +1,129 @@
+#!/sbin/openrc-run
+description="Immich: its server, machine learning, PostgreSQL and Valkey, in rootless containers"
+
+podman=/usr/local/bin/klokast-podman
+run=/run/immich
+# The user of each container. User N of a container is the account 99999+N of the VM. These numbers never
+# change: they own the files of the data disk.
+postgres=999
+valkey=998
+server=1000
+learning=1001
+# The database upgrade of a new Immich version can take minutes.
+deadline=480
+
+depend() {
+    need klokast-storage klokast-containers
+    # The filter must be complete before the network starts. No container needs the network to start.
+    before klokast-network
+}
+
+# account USER: the account of the VM for this container user.
+account() {
+    echo $((99999 + $1))
+}
+
+# directory USER MODE PATH: a directory that only this container user can open.
+directory() {
+    install -d -o "$(account "$1")" -g "$(account "$1")" -m "$2" "$3"
+}
+
+# container NAME USER [OPTION]... IMAGE [ARGUMENT]...: start a container of the sealed image store.
+container() {
+    name="$1"
+    user="$2"
+    shift 2
+    ebegin "Starting $name"
+    # Podman restarts a container that stops with an error, as the compose file of Immich asks.
+    "$podman" run --detach --replace --name "$name" --pull=never --user "$user:$user" \
+        --read-only --cap-drop=all --security-opt=no-new-privileges --no-healthcheck \
+        --restart=on-failure --env HOME=/tmp "$@" >/dev/null
+    eend $?
+}
+
+# ready NAME COMMAND...: wait until COMMAND succeeds. A container that stopped 3 times does not become ready.
+ready() {
+    name="$1"
+    shift
+    ebegin "Waiting for $name"
+    waited=0
+    until "$@" >/dev/null 2>&1; do
+        restarts="$("$podman" inspect --format '{{.RestartCount}}' "$name")" || restarts=3
+        if [ "$restarts" -ge 3 ] || [ "$waited" -ge "$deadline" ]; then
+            eend 1 "$name is not ready after $waited seconds and $restarts restarts. Its last lines:"
+            "$podman" logs --tail 40 "$name" >&2
+            return 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    eend 0
+}
+
+# During the first start, a temporary PostgreSQL server uses the same socket. Process 1 is then a shell.
+database_ready() {
+    # The container expands this text.
+    # shellcheck disable=SC2016
+    "$podman" exec postgres sh -c '[ "$(cat /proc/1/comm)" = postgres ] && pg_isready --quiet --username=postgres --dbname=immich'
+}
+
+web_ready() {
+    wget -q -T 5 -O - http://127.0.0.1:2283/api/server/ping
+}
+
+start() {
+    . /etc/klokast-app.conf
+    if [ -z "${KLOKAST_DATA_DIR:-}" ]; then
+        eerror "The VM has no data disk: KLOKAST_DATA_DIR is empty"
+        return 1
+    fi
+    case "${KLOKAST_FEATURE_MACHINE_LEARNING:-}" in
+        true|false) ;;
+        *) eerror "The parameter machine-learning is not true or false: '${KLOKAST_FEATURE_MACHINE_LEARNING:-}'"; return 1 ;;
+    esac
+    ebegin "Loading the filter"
+    nft --define gateway="$KLOKAST_GATEWAY" --define server="$(account $server)" --define learning="$(account $learning)" \
+        --file /etc/immich.nft
+    eend $? || return 1
+    # Only Podman can enter the directory of the sockets; it gives them to the server only.
+    install -d -o root -g containers -m 0750 "$run"
+    directory $postgres 0755 "$run/postgres"
+    directory $valkey 0755 "$run/valkey"
+    directory $postgres 0700 "$KLOKAST_DATA_DIR/database"
+    directory $server 0700 "$KLOKAST_DATA_DIR/photos"
+    directory $learning 0700 "$KLOKAST_DATA_DIR/models"
+
+    # The database has no network. Its socket needs no password: only the server has the socket.
+    container postgres $postgres --network=none --shm-size=256m --tmpfs /etc/postgresql:mode=1777 \
+        --volume "$KLOKAST_DATA_DIR/database:/var/lib/postgresql" --volume "$run/postgres:/run/postgresql" \
+        --env POSTGRES_USER=postgres --env POSTGRES_DB=immich --env POSTGRES_HOST_AUTH_METHOD=trust \
+        localhost/postgres:sealed postgres -c config_file=/etc/postgresql/postgresql.conf -c listen_addresses= || return 1
+    container valkey $valkey --network=none --volume "$run/valkey:/run/valkey" \
+        localhost/valkey:sealed valkey-server --port 0 --unixsocket /run/valkey/valkey.sock --unixsocketperm 777 \
+        --save '' --appendonly no || return 1
+    if [ "$KLOKAST_FEATURE_MACHINE_LEARNING" = true ]; then
+        container machine-learning $learning --network=host --volume "$KLOKAST_DATA_DIR/models:/cache" \
+            --env IMMICH_HOST=127.0.0.1 localhost/machine-learning:sealed || return 1
+    fi
+    ready postgres database_ready || return 1
+    # The address of tailscale0 is not known yet: the filter lets 2283 in only from tailscale0.
+    container server $server --network=host \
+        --volume "$KLOKAST_DATA_DIR/photos:/data" --volume "$run/postgres:/run/postgresql" --volume "$run/valkey:/run/valkey" \
+        --env 'DB_URL=postgresql://postgres@localhost/immich?host=/run/postgresql' --env REDIS_SOCKET=/run/valkey/valkey.sock \
+        --env IMMICH_TRUSTED_PROXIES=127.0.0.1 --env IMMICH_CONFIG_NEW_VERSION_CHECK_ENABLED=false \
+        --env "IMMICH_CONFIG_MACHINE_LEARNING_ENABLED=$KLOKAST_FEATURE_MACHINE_LEARNING" \
+        --env IMMICH_CONFIG_MACHINE_LEARNING_URLS=http://127.0.0.1:3003 localhost/server:sealed || return 1
+    ready server web_ready
+}
+
+stop() {
+    # The database stops last, when no other container uses it.
+    failed=0
+    for name in server machine-learning valkey postgres; do
+        "$podman" container exists "$name" || continue
+        ebegin "Stopping $name"
+        "$podman" stop --time 120 "$name" >/dev/null
+        eend $? || failed=1
+    done
+    return "$failed"
+}

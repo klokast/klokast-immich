@@ -1,0 +1,76 @@
+# Klokast connector manifest v1. The Platform reads it as data; see doc/connectors.md in klokast/klokast-box.
+schema_version: 1
+app: immich
+risk_class: private_service
+default_isolation: dedicated_alpine_vm
+placement_mode: single_box
+features:
+  - id: library-size-gib
+    type: integer
+    minimum: 20
+    maximum: 9000
+    default: 100
+    rationale: >-
+      The size of the data disk in GiB: the photos and videos, their previews,
+      the database and its daily dumps. It can only grow.
+  - id: machine-learning
+    type: boolean
+    default: true
+    rationale: >-
+      Search by the content of a photo, face groups and text recognition, all
+      inside the VM. It downloads its models from Hugging Face.
+datasets:
+  - id: library
+    type: durable_user_data
+    vm: photos
+    size_feature: library-size-gib
+    rationale: >-
+      The original photos and videos of the household, and the database with the
+      accounts, albums and faces. A loss cannot be repaired.
+resources:
+  compute:
+    - id: photos
+      type: app_vm
+      zone: dmz
+      privilege: unprivileged_daemons
+      lifecycle: rebuilt_with_retained_data
+      isolation: dedicated_pvh_vm
+      hostname_suffix: immich
+      guest_os: alpine
+      memory_mb: 8192
+      vcpus: 4
+      lv_size: 10G
+      rationale: >-
+        The four container images of the Immich project, in rootless Podman. Each
+        container has its own account, no capability and a read-only root. The
+        database and the job queue have no network. No login or package manager.
+      image:
+        packages: [nftables]
+        containers:
+          # The images that docker-compose.yml of Immich v4.0.1 names.
+          - {name: server, image: "ghcr.io/immich-app/immich-server@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907"}
+          - {name: machine-learning, image: "ghcr.io/immich-app/immich-machine-learning@sha256:0d8d2f2fcb6da353f4b1ed033300f96748b4a22153bea0d7c47f95053637ccc5"}
+          - {name: postgres, image: "ghcr.io/immich-app/postgres@sha256:a1c18549fff597b92a7b7dbe25aac3f0a284195b2ca49d89a5fb15a1a226e0c3"}
+          - {name: valkey, image: "docker.io/valkey/valkey@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7"}
+        files:
+          - {source: vm/immich.openrc, target: /etc/init.d/immich, mode: "0755"}
+          - {source: vm/immich.nft, target: /etc/immich.nft, mode: "0644"}
+        service: immich
+  network:
+    - id: photos-egress
+      type: wan_egress
+      required: true
+      from_zone: dmz
+      tcp_ports: [443]
+      udp_ports: [3478, 41641]
+      rationale: >-
+        Machine learning downloads its models from Hugging Face on TCP 443; the
+        filter of the VM gives this to no other container. Tailscale control,
+        relay and peer transport of the VM identity.
+  tailnet:
+    - id: photos-tailnet
+      required: true
+      hostname_pattern: "{box}-immich"
+      grants:
+        - {src: group:family, tcp_ports: [2283]}
+        - {src: group:operators, tcp_ports: [2283]}
