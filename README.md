@@ -124,5 +124,8 @@ container gets.
 
 - The backup function inside Immich ("FUTO Backups") cannot reach the
   internet, so it does not work.
+- At its first start, Immich loads a table of place names. If the VM stops
+  during this work, Immich reports "Detected schema drift" for
+  `geodata_places` at the next start and loads the table again.
 - The VM does not use a graphics processor. The conversion of a long video
   takes time.
