@@ -14,10 +14,9 @@ in a browser, from the Tailnet.
   pinned by its digest. Podman runs them without root rights.
 - Each container has its own account, no privilege and a read-only file system.
   The database and the job queue have no network.
-- A filter in the VM lets in only the Tailnet: the web port 2283, the copy
-  between the two VMs, and the operations of the controllers. The Immich server
-  can open no connection to the internet. Only machine learning can: it
-  downloads its models.
+- The VM lets in only the Tailnet: the web port 2283, the copy between the two
+  VMs, and the operations of the controllers. The Immich server can open no
+  connection to the internet. Only machine learning can: it downloads its models.
 - The data disk keeps the photos, the database, the accounts and the copies
   when the VM is rebuilt.
 - The VM has no login, SSH server or package manager.
@@ -195,7 +194,7 @@ Start a copy with `backup-now` before such an update.
 | `vm/backup` | Active: let the other VM read the photos. Passive: copy, keep the copies, and check them |
 | `vm/operation` | The operations |
 | `vm/common` | The accounts, the directories and the database functions that these programs share |
-| `vm/immich.nft` | The filter of the VM |
+| `vm/immich.nft` | What each account can reach |
 | `tests/test_immich.py` | Tests of the programs with fake tools: `python3 -m unittest discover -s tests` |
 
 ## The copy

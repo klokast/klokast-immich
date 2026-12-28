@@ -57,10 +57,9 @@ start() {
         chown stunnel:stunnel "$tls/key.pem" "$tls/cert.new" && mv "$tls/cert.new" "$tls/cert.pem"
         eend $? || return 1
     fi
-    # The operations ask the copy service through this queue.
+    # The program of the operations asks the copy service through this queue.
     rm -f "$work/queue"
     mkfifo -m 0600 "$work/queue" && chown stunnel:stunnel "$work/queue" || return 1
-    start_daemon operations stunnel /usr/bin/nc -lk -p 7700 -e "$libexec/operation" || return 1
     if [ "$KLOKAST_ROLE" = passive ]; then
         "$libexec/library" retire || return 1
         start_daemon keep root "$libexec/backup" keep
@@ -81,7 +80,7 @@ start() {
 
 stop() {
     . "$libexec/common"
-    for daemon in library keep serve operations; do
+    for daemon in library keep serve; do
         [ -e "$work/$daemon.pid" ] || continue
         ebegin "Stopping $daemon"
         # Each daemon has its own session. A shell ends only after its running program, so all get the signal.

@@ -93,7 +93,10 @@ class VMTest(unittest.TestCase):
         return self.sh((self.libexec / program).read_text().split('\ncase "${1:-}" in')[0] + '\nsleep() { :; }\n' + call)
 
     def operation(self, name, data=''):
-        return subprocess.run([*SHELL, str(self.libexec / 'operation')], input=name + '\n' + data, capture_output=True, text=True, timeout=60).stdout
+        """The answer of the operation, with the last line `ok` that the Platform adds to a success."""
+        result = subprocess.run([*SHELL, str(self.libexec / 'operation'), name], input=data, capture_output=True, text=True, timeout=60)
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        return result.stdout + ('ok\n' if result.returncode == 0 else '')
 
     def files(self, *paths, text='x'):
         for path in paths:
@@ -171,11 +174,10 @@ class ActiveTest(VMTest):
 
     def test_a_stop_ends_each_program_of_a_daemon(self):
         self.service()
-        for name in ('operations', 'serve'):
-            (self.work / (name + '.pid')).write_text('77\n')
+        (self.work / 'serve.pid').write_text('77\n')
         self.tool('pgrep', 'exit 1')
         self.assertEqual(self.service('stop').returncode, 0)
-        self.assertEqual([call[1:] for call in self.calls if call[0] == 'pkill'], 2 * [['-TERM', '-s', '77'], ['-KILL', '-s', '77']])
+        self.assertEqual([call[1:] for call in self.calls if call[0] == 'pkill'], [['-TERM', '-s', '77'], ['-KILL', '-s', '77']])
         self.assertEqual(list(self.work.glob('*.pid')), [])
 
     def test_the_database_stops_last(self):
@@ -196,11 +198,13 @@ class ActiveTest(VMTest):
                                capture_output=True, text=True, env=dict(os.environ, PATH=os.environ['PATH'] + ':/usr/sbin'))
         self.assertEqual(shown.returncode, 0, shown.stderr)
         chains = {item['chain']['name']: item['chain']['policy'] for item in json.loads(shown.stdout)['nftables'] if 'chain' in item}
-        self.assertEqual(chains, {'input': 'drop', 'forward': 'drop', 'output': 'drop'})
+        # The Platform filters the incoming traffic in its own table: a flush would delete it.
+        self.assertEqual(chains, {'output': 'drop'})
+        self.assertNotIn('flush ruleset', rules.read_text())
 
     def test_the_active_box_serves_the_copy_and_keeps_its_key(self):
         self.assertEqual(self.service().returncode, 0)
-        self.assertEqual(self.daemons(), ['operations', 'serve'])
+        self.assertEqual(self.daemons(), ['serve'])
         key = self.data / 'backup/tls/key.pem'
         self.assertEqual((key.read_text(), key.stat().st_mode & 0o777), ('KEY\n', 0o600))
         self.service()
@@ -224,8 +228,10 @@ class ActiveTest(VMTest):
 
     def test_the_operations_of_the_manifest_are_the_operations_of_the_program(self):
         declared = set(re.findall(r'\{id: ([a-z-]+), input:', MANIFEST))
-        self.assertEqual(declared, set(re.findall(r'^    ([a-z-]+)\) .*echo ok ;;$', (ROOT / 'vm/operation').read_text(), re.M)))
-        self.assertEqual(self.operation('reboot'), 'This VM does not have that operation.\n')
+        self.assertEqual(declared, set(re.findall(r'^    ([a-z-]+)\) .* ;;$', (ROOT / 'vm/operation').read_text(), re.M)))
+        self.assertEqual(self.operation('reboot'), 'unknown operation reboot\n')
+        # The key of the copy is on the data disk, which keeps the number of its owner.
+        self.assertIn('accounts:\n          - {name: stunnel, number: 2001}\n', MANIFEST)
 
     def test_health_of_the_active_box(self):
         self.service()
@@ -258,7 +264,7 @@ class RoleTest(VMTest):
         self.files('photos/upload/a.jpg', 'photos/backups/immich-db-backup-1.sql.gz', 'photos/thumbs/.immich', 'photos/thumbs/u/a.webp', 'photos/encoded-video/u/a.mp4',
                    'photos/encoded-video/u/b-MP.mp4', 'database/PG_VERSION')
         self.assertEqual(self.service(KLOKAST_ROLE='passive').returncode, 0)
-        self.assertEqual((self.started, self.daemons()), ({}, ['operations', 'keep']))
+        self.assertEqual((self.started, self.daemons()), ({}, ['keep']))
         [date] = os.listdir(self.data / 'backup/copies')
         copy = self.data / 'backup/copies' / date
         self.assertEqual(sorted(str(p.relative_to(copy)) for p in copy.rglob('*') if p.is_file()),
@@ -281,7 +287,7 @@ class RoleTest(VMTest):
         self.copies()
         self.assertEqual(self.service().returncode, 0)
         # The service starts before the network, so a restore cannot delay it.
-        self.assertEqual((self.started, self.daemons()), ({}, ['operations', 'serve', 'library']))
+        self.assertEqual((self.started, self.daemons()), ({}, ['serve', 'library']))
         result = self.sh(str(self.libexec / 'library') + ' start')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / 'sql').read_text().splitlines()[1:], ['CREATE TABLE asset ();', '\\echo loaded'])
@@ -293,7 +299,7 @@ class RoleTest(VMTest):
         self.assertEqual(sorted(os.listdir(self.data / 'backup')), ['copies', 'state', 'tls'])
         # The next start does not restore again.
         self.service()
-        self.assertEqual(self.daemons(), ['operations', 'serve'])
+        self.assertEqual(self.daemons(), ['serve'])
 
     def test_a_restore_uses_the_newest_copy_with_a_dump(self):
         self.copies()
@@ -322,7 +328,7 @@ class RoleTest(VMTest):
         self.copies()
         self.files('photos.new/upload/a.jpg', 'database/PG_VERSION')
         self.assertEqual(self.service().returncode, 0)
-        self.assertEqual((self.daemons(), sorted(self.started)), (['operations', 'serve'], sorted(NAMES)))
+        self.assertEqual((self.daemons(), sorted(self.started)), (['serve'], sorted(NAMES)))
         self.assertTrue((self.data / 'photos/upload/a.jpg').exists())
 
 

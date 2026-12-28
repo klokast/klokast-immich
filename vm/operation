@@ -1,7 +1,6 @@
 #!/bin/sh
-# The entry point of the operations (doc/connectors.md#operations in klokast/klokast-box): nc runs it as
-# `stunnel` for each connection, with the connection as stdin, stdout and stderr. The first line is the
-# operation, the rest is its input. The last line of a success is `ok`.
+# The operations (doc/connectors.md#operations in klokast/klokast-box): the Platform runs this as `stunnel`
+# with the ID of a declared operation, and its input as stdin. The exit status is the result.
 set -u
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -82,11 +81,10 @@ health_passive() {
     return "$good"
 }
 
-IFS= read -r name || name=
-case "$name" in
-    certificate) certificate && echo ok ;;
-    peer-certificate) peer_certificate && echo ok ;;
-    backup-now) backup_now && echo ok ;;
-    health) "health_$KLOKAST_ROLE" && echo ok ;;
-    *) echo 'This VM does not have that operation.' ;;
+case "$1" in
+    certificate) certificate ;;
+    peer-certificate) peer_certificate ;;
+    backup-now) backup_now ;;
+    health) "health_$KLOKAST_ROLE" ;;
+    *) echo "unknown operation $1"; exit 1 ;;
 esac

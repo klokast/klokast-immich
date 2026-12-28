@@ -1,8 +1,6 @@
 # Klokast connector manifest v1. The Platform reads it as data; see doc/connectors.md in klokast/klokast-box.
 schema_version: 1
 app: immich
-risk_class: private_service
-default_isolation: dedicated_alpine_vm
 placement_mode: active_passive
 features:
   - id: library-size-gib
@@ -33,11 +31,7 @@ resources:
     - id: photos
       type: app_vm
       zone: dmz
-      privilege: unprivileged_daemons
-      lifecycle: rebuilt_with_retained_data
-      isolation: dedicated_pvh_vm
       hostname_suffix: immich
-      guest_os: alpine
       memory_mb: 8192
       vcpus: 4
       lv_size: 10G
@@ -61,6 +55,9 @@ resources:
           - {source: vm/backup, target: /usr/local/libexec/immich/backup, mode: "0755"}
           - {source: vm/operation, target: /usr/local/libexec/immich/operation, mode: "0755"}
         service: immich
+        accounts:
+          - {name: stunnel, number: 2001}
+        operation_program: {path: /usr/local/libexec/immich/operation, user: stunnel}
         operations:
           - {id: health, input: none, rationale: Show if Immich answers or the age of the last copy and check.}
           - {id: certificate, input: none, rationale: Show the public certificate of this VM for the copy.}
@@ -69,18 +66,12 @@ resources:
   network:
     - id: photos-egress
       type: wan_egress
-      required: true
-      from_zone: dmz
       tcp_ports: [443]
-      udp_ports: [3478, 41641]
       rationale: >-
         Machine learning downloads its models from Hugging Face on TCP 443; the
-        filter of the VM gives this to no other container. Tailscale control,
-        relay and peer transport of the VM identity.
+        filter of the VM gives this to no other container.
   tailnet:
     - id: photos-tailnet
-      required: true
-      hostname_pattern: "{box}-immich"
       grants:
         - {src: group:family, tcp_ports: [2283]}
         - {src: group:operators, tcp_ports: [2283]}
