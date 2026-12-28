@@ -3,7 +3,7 @@ schema_version: 1
 app: immich
 risk_class: private_service
 default_isolation: dedicated_alpine_vm
-placement_mode: single_box
+placement_mode: active_passive
 features:
   - id: library-size-gib
     type: integer
@@ -11,8 +11,8 @@ features:
     maximum: 9000
     default: 100
     rationale: >-
-      The size of the data disk in GiB: the photos and videos, their previews,
-      the database and its daily dumps. It can only grow.
+      The size of the data disk in GiB, on each of the two boxes: the photos and
+      videos, their previews, the database and its daily dumps. It can only grow.
   - id: machine-learning
     type: boolean
     default: true
@@ -26,7 +26,8 @@ datasets:
     size_feature: library-size-gib
     rationale: >-
       The original photos and videos of the household, and the database with the
-      accounts, albums and faces. A loss cannot be repaired.
+      accounts, albums and faces. The passive box has a copy of each night: the
+      newest 7, and the first of each of 5 weeks and of 12 months before this one.
 resources:
   compute:
     - id: photos
@@ -45,7 +46,7 @@ resources:
         container has its own account, no capability and a read-only root. The
         database and the job queue have no network. No login or package manager.
       image:
-        packages: [nftables]
+        packages: [nftables, openssl, rsync, stunnel]
         containers:
           # The images that docker-compose.yml of Immich v4.0.1 names.
           - {name: server, image: "ghcr.io/immich-app/immich-server@sha256:f77527b0defb6cb2a031913d654664096258383d80888cae77c15661b9593907"}
@@ -55,7 +56,16 @@ resources:
         files:
           - {source: vm/immich.openrc, target: /etc/init.d/immich, mode: "0755"}
           - {source: vm/immich.nft, target: /etc/immich.nft, mode: "0644"}
+          - {source: vm/common, target: /usr/local/libexec/immich/common, mode: "0644"}
+          - {source: vm/library, target: /usr/local/libexec/immich/library, mode: "0755"}
+          - {source: vm/backup, target: /usr/local/libexec/immich/backup, mode: "0755"}
+          - {source: vm/operation, target: /usr/local/libexec/immich/operation, mode: "0755"}
         service: immich
+        operations:
+          - {id: health, input: none, rationale: Show if Immich answers or the age of the last copy and check.}
+          - {id: certificate, input: none, rationale: Show the public certificate of this VM for the copy.}
+          - {id: peer-certificate, input: secret, max_bytes: 16384, rationale: Set the certificate of the other VM. It is public.}
+          - {id: backup-now, input: none, rationale: Start a copy on the passive box.}
   network:
     - id: photos-egress
       type: wan_egress
@@ -74,3 +84,5 @@ resources:
       grants:
         - {src: group:family, tcp_ports: [2283]}
         - {src: group:operators, tcp_ports: [2283]}
+        # The passive box reads the photos and the database dumps, in TLS 1.3 with one accepted certificate.
+        - {src: self, tcp_ports: [8730]}

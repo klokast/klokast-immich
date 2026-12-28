@@ -1,0 +1,113 @@
+# Shared by the programs of the VM: the accounts, the directories of the data disk and the containers.
+# shellcheck shell=sh disable=SC2034
+. /etc/klokast-app.conf
+podman=/usr/local/bin/klokast-podman
+# Only root and Podman enter `run`, because each user of the database socket is its administrator. The
+# programs of the backup have `work`.
+run=/run/immich
+work=/run/immich-backup
+data="$KLOKAST_DATA_DIR"
+# The active box has the library: photos and database. The passive box has the backup: the mirror that
+# the copy writes, and one complete copy for each date. An unchanged file is one file with many names.
+photos="$data/photos"
+database="$data/database"
+mirror="$data/backup/mirror"
+copies="$data/backup/copies"
+state="$data/backup/state"
+tls="$data/backup/tls"
+# The user of each container. User N of a container is the account 99999+N of the VM. These numbers never
+# change: they own the files of the data disk.
+postgres=999
+valkey=998
+server=1000
+learning=1001
+# The database upgrade of a new Immich version can take minutes.
+deadline=480
+
+# account USER: the account of the VM for this container user.
+account() {
+    echo $((99999 + $1))
+}
+
+# directory USER MODE PATH: a directory that only this container user can open.
+directory() {
+    install -d -o "$(account "$1")" -g "$(account "$1")" -m "$2" "$3"
+}
+
+# container NAME USER [OPTION]... IMAGE [ARGUMENT]...: start a container of the sealed image store.
+container() {
+    name="$1"
+    user="$2"
+    shift 2
+    echo "Starting $name"
+    # Podman restarts a container that stops with an error, as the compose file of Immich asks.
+    "$podman" run --detach --replace --name "$name" --pull=never --user "$user:$user" \
+        --read-only --cap-drop=all --security-opt=no-new-privileges --no-healthcheck \
+        --restart=on-failure --env HOME=/tmp "$@" >/dev/null
+}
+
+# ready NAME COMMAND...: wait until COMMAND succeeds. A container that stopped 3 times does not become ready.
+ready() {
+    name="$1"
+    shift
+    echo "Waiting for $name"
+    waited=0
+    until "$@" >/dev/null 2>&1; do
+        restarts="$("$podman" inspect --format '{{.RestartCount}}' "$name")" || restarts=3
+        if [ "$restarts" -ge 3 ] || [ "$waited" -ge "$deadline" ]; then
+            echo "$name is not ready after $waited seconds and $restarts restarts. Its last lines:"
+            "$podman" logs --tail 40 "$name" 2>&1
+            return 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+
+# stop_container NAME: stop it if it exists.
+stop_container() {
+    "$podman" container exists "$1" || return 0
+    echo "Stopping $1"
+    "$podman" stop --time 120 "$1" >/dev/null
+}
+
+# During the first start, a temporary PostgreSQL server uses the same socket. Process 1 is then a shell.
+database_ready() {
+    # The container expands this text.
+    # shellcheck disable=SC2016
+    "$podman" exec postgres sh -c '[ "$(cat /proc/1/comm)" = postgres ] && pg_isready --quiet --username=postgres --dbname=immich'
+}
+
+# start_database DIRECTORY: PostgreSQL with the data in DIRECTORY. It has no network. Its socket needs no
+# password: only the server has the socket.
+start_database() {
+    directory $postgres 0700 "$1" || return 1
+    container postgres $postgres --network=none --shm-size=256m --tmpfs /etc/postgresql:mode=1777 \
+        --volume "$1:/var/lib/postgresql" --volume "$run/postgres:/run/postgresql" \
+        --env POSTGRES_USER=postgres --env POSTGRES_DB=immich --env POSTGRES_HOST_AUTH_METHOD=trust \
+        localhost/postgres:sealed postgres -c config_file=/etc/postgresql/postgresql.conf -c listen_addresses=
+}
+
+# dates: the dates of the complete copies, the newest first.
+dates() {
+    ls "$copies" 2>/dev/null | grep -Ex '[0-9]{4}-[0-9]{2}-[0-9]{2}' | sort -r
+}
+
+# newest_dump DATE: the newest database dump in the copy of this date.
+newest_dump() {
+    find "$copies/$1/backups" -type f -name 'immich-db-backup-*.sql.gz' 2>/dev/null | sort | tail -n 1
+}
+
+# load_dump DUMP DIRECTORY: make a new database in DIRECTORY from a dump of Immich, and leave it running.
+# The dump is input from the other box: psql runs in the container, which has no network and no photos.
+load_dump() {
+    rm -rf "$2" && start_database "$2" && ready postgres database_ready || return 1
+    echo "Loading $(basename "$1")"
+    # As Immich does it: into an empty schema, all or nothing.
+    { echo 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' && gunzip -c "$1" && printf '%s\n' '\echo loaded'; } |
+        "$podman" exec --interactive postgres psql --username=postgres --dbname=immich --quiet --no-psqlrc \
+            --single-transaction --set ON_ERROR_STOP=on >"$run/load.log" 2>&1 && grep -qx loaded "$run/load.log" && return 0
+    echo 'The database does not take the dump. The last lines of psql:'
+    tail -n 5 "$run/load.log"
+    return 1
+}

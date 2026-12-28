@@ -1,16 +1,19 @@
-# The filter of the VM. In: only the web port of Immich from the Tailnet, and the peer transport of
-# Tailscale. Out: only machine learning and Tailscale. The service loads it before it starts a container.
+# The filter of the VM. In, from the Tailnet: the web port of Immich, the copy to the passive box (8730) and
+# the operations of the controllers (7700); and the peer transport of Tailscale. Out: only the copy, machine
+# learning and Tailscale. The service loads it before it starts a program.
 # The database and the job queue have no network at all.
 flush ruleset
 table inet filter {
 	chain input {
 		type filter hook input priority 0; policy drop;
+		# Another account of the VM cannot send an operation or read the copy.
+		iifname "lo" tcp dport { 7700, 8730 } drop
 		iifname "lo" accept
 		ct state established,related accept
 		ct state invalid drop
 		ip protocol icmp accept
 		meta l4proto ipv6-icmp accept
-		iifname "tailscale0" tcp dport 2283 accept
+		iifname "tailscale0" tcp dport { 2283, 7700, 8730 } accept
 		iifname "eth0" udp dport 41641 accept
 	}
 	chain forward {
@@ -25,6 +28,8 @@ table inet filter {
 		meta skuid $server oifname "lo" tcp dport 3003 accept
 		meta skuid $server drop
 		oifname "lo" accept
+		# The Tailnet policy lets this port reach only the other VM of this application.
+		oifname "tailscale0" tcp dport 8730 meta skuid "stunnel" accept
 		ip daddr $gateway udp dport 53 meta skuid { "root", $learning } accept
 		ip daddr $gateway tcp dport 53 meta skuid { "root", $learning } accept
 		oifname "eth0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop

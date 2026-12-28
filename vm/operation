@@ -1,0 +1,92 @@
+#!/bin/sh
+# The entry point of the operations (doc/connectors.md#operations in klokast/klokast-box): nc runs it as
+# `stunnel` for each connection, with the connection as stdin, stdout and stderr. The first line is the
+# operation, the rest is its input. The last line of a success is `ok`.
+set -u
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /usr/local/libexec/immich/common
+
+certificate() {
+    cat "$tls/cert.pem"
+}
+
+peer_certificate() {
+    # The input can have the other lines that kk shows. Only the certificate is kept.
+    openssl x509 -out "$tls/peer.new" 2>/dev/null
+    if ! openssl x509 -in "$tls/peer.new" -noout -text 2>/dev/null | grep -q 'Public Key Algorithm: ML-DSA-87'; then
+        rm -f "$tls/peer.new"
+        echo "This is not one ML-DSA-87 certificate. Give the answer of the operation certificate of $KLOKAST_PEER."
+        return 1
+    fi
+    if cmp -s "$tls/peer.new" "$tls/cert.pem"; then
+        rm -f "$tls/peer.new"
+        echo "This is the certificate of $KLOKAST_HOSTNAME itself. Give the one of $KLOKAST_PEER."
+        return 1
+    fi
+    mv "$tls/peer.new" "$tls/peer.pem" && sync || return 1
+    if [ "$KLOKAST_ROLE" = active ]; then
+        # The service starts stunnel again, with this certificate.
+        pid="$(cat "$work/stunnel/pid" 2>/dev/null)" && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = stunnel ] && kill "$pid"
+        echo "$KLOKAST_HOSTNAME lets only this certificate read the photos."
+    else
+        request || return 1
+    fi
+}
+
+request() {
+    [ -p "$work/queue" ] || { echo 'The copy service has no queue.'; return 1; }
+    # Open for reading and writing: this does not wait when the service does not run.
+    echo now 1<>"$work/queue" && echo "The copy from $KLOKAST_PEER starts now. The operation health shows its result."
+}
+
+backup_now() {
+    [ "$KLOKAST_ROLE" = passive ] || { echo "$KLOKAST_HOSTNAME is the active box. Ask $KLOKAST_PEER for the copy."; return 1; }
+    request
+}
+
+# hours_since FILE [LINE]: the age of the time in this line of the file.
+hours_since() {
+    echo $((($(date +%s) - $(sed -n "${2:-1}p" "$state/$1")) / 3600))
+}
+
+health_active() {
+    if ! wget -q -T 20 -O /dev/null http://127.0.0.1:2283/api/server/ping 2>/dev/null; then
+        echo "Immich does not answer. Its start says: $(tail -n 5 "$work/library.log" 2>/dev/null)"
+        return 1
+    fi
+    [ -s "$tls/peer.pem" ] || { echo "Immich answers, but $KLOKAST_PEER cannot make a backup: its certificate is missing here."; return 1; }
+    [ -s "$work/stunnel/pid" ] || { echo "Immich answers, but the copy service does not run: $(tail -n 5 "$work/serve.log")"; return 1; }
+    echo "active: Immich answers. $KLOKAST_PEER keeps the backup and shows its state."
+}
+
+health_passive() {
+    good=0
+    if [ -s "$state/complete" ]; then
+        echo "passive: the last complete copy is $(hours_since complete) hours old: $(sed -n 2p "$state/complete"); $(sed -n 3p "$state/complete")."
+        [ "$(hours_since complete)" -le 72 ] || good=1
+        if [ "$(hours_since complete 4)" -gt 72 ]; then
+            echo "Its newest database dump is $(hours_since complete 4) hours old. Immich on $KLOKAST_PEER must make one each day."
+            good=1
+        fi
+    else
+        echo 'passive: there is no complete copy yet.'
+        good=1
+    fi
+    [ ! -s "$state/running" ] || echo "A copy or a check runs for $(hours_since running) hours."
+    if [ -s "$state/error" ]; then echo "The last copy failed: $(cat "$state/error")."; fi
+    if [ -s "$state/check" ]; then
+        echo "Last check, $(($(hours_since check) / 24)) days ago: $(sed -n '3,$p' "$state/check")."
+        [ "$(sed -n 2p "$state/check")" = good ] && [ "$(hours_since check)" -le $((40 * 24)) ] || good=1
+    fi
+    return "$good"
+}
+
+IFS= read -r name || name=
+case "$name" in
+    certificate) certificate && echo ok ;;
+    peer-certificate) peer_certificate && echo ok ;;
+    backup-now) backup_now && echo ok ;;
+    health) "health_$KLOKAST_ROLE" && echo ok ;;
+    *) echo 'This VM does not have that operation.' ;;
+esac

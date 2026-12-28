@@ -1,0 +1,201 @@
+#!/bin/sh
+# backup serve: on the active box, let the VM of the passive box read the photos and the database dumps.
+# backup keep: on the passive box, make a copy each night at 03:00 UTC, one hour after Immich dumps its
+# database, and at each request in the queue. Both run until the VM stops, as root.
+#
+# rsync and stunnel run as the account stunnel. TLS 1.3 with the values of doc/cryptography.md of Klokast;
+# each side accepts only the one certificate of the other side.
+set -u
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /usr/local/libexec/immich/common
+port=8730
+day=86400
+hour=$((3 * 3600))
+check_interval=$((30 * day))
+
+# stunnel_conf LINE...: a configuration with these lines. `syslog` is valid only before a [section].
+stunnel_conf() {
+    printf 'syslog = no\ndebug = warning\n'
+    printf '%s\n' "$@"
+    cat <<END
+cert = $tls/cert.pem
+key = $tls/key.pem
+CAfile = $tls/peer.pem
+verifyPeer = yes
+sslVersionMin = TLSv1.3
+ciphersuites = TLS_AES_256_GCM_SHA384
+curves = SecP384r1MLKEM1024
+END
+}
+
+serve() {
+    cat >"$work/rsyncd.conf" <<END
+use chroot = no
+[photos]
+path = $photos
+read only = yes
+list = no
+END
+    stunnel_conf 'foreground = yes' "pid = $work/stunnel/pid" '[backup]' "accept = $port" 'exec = /usr/bin/rsync' \
+        "execArgs = rsync --daemon --config=$work/rsyncd.conf" >"$work/serve.conf"
+    chmod 0644 "$work/rsyncd.conf" "$work/serve.conf"
+    while :; do
+        # The operation peer-certificate writes this file, then it stops the running stunnel.
+        until [ -s "$tls/peer.pem" ]; do sleep 2; done
+        # Its one capability reads each file and writes none.
+        setpriv --reuid=stunnel --regid=stunnel --clear-groups --no-new-privs --inh-caps=-all,+dac_read_search \
+            --ambient-caps=-all,+dac_read_search --bounding-set=-all,+dac_read_search \
+            stunnel "$work/serve.conf" >"$work/serve.log" 2>&1
+        sleep 5
+    done
+}
+
+# fetch ARGUMENT...: rsync without a right on this VM. The other box could attack it, so nothing of it
+# continues after the copy: with the first process of a PID namespace, all others end.
+fetch() {
+    unshare --pid -f setpriv --reuid=stunnel --regid=stunnel --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all \
+        env -i "PATH=$PATH" "RSYNC_CONNECT_PROG=stunnel $work/fetch.conf" \
+        rsync --recursive --times --omit-dir-times --delete --timeout=600 --partial-dir=.rsync-partial "$@"
+    result=$?
+    # 24: a file went away during the copy. A person deleted a photo, or Immich an old dump.
+    [ "$result" != 24 ] || result=0
+    return "$result"
+}
+
+# The last lines of the programs, for the family admin.
+native() {
+    cat "$work/stunnel/fetch.log" "$work/log" 2>/dev/null | tail -n 6
+}
+
+# Make one complete copy, or print the reason and fail.
+copy() {
+    [ -s "$tls/peer.pem" ] || { echo "this VM has no certificate of $KLOKAST_PEER; see the README of the connector"; return 1; }
+    # After a start of the VM, the Tailnet connects within seconds.
+    waited=0
+    until address="$(tailscale ip -4 "$KLOKAST_PEER" 2>"$work/log")" && [ -n "$address" ]; do
+        [ "$waited" -lt 300 ] || { echo "the Tailnet shows no machine $KLOKAST_PEER: $(native)"; return 1; }
+        sleep 5
+        waited=$((waited + 5))
+    done
+    stunnel_conf 'client = yes' 'foreground = quiet' 'pid =' "output = $work/stunnel/fetch.log" \
+        "connect = $address:$port" >"$work/fetch.conf"
+    chmod 0644 "$work/fetch.conf"
+    rm -f "$work/stunnel/fetch.log"
+    install -d -o stunnel -g stunnel -m 0700 "$mirror" "$mirror/backups"
+    # First the database, then the files: each photo in the dump is then also in the copy. Immich makes the previews
+    # and the encoded videos again, but not the video of a motion photo (-MP.mp4), which it lists as an original.
+    fetch --exclude='*.tmp' rsync://peer/photos/backups/ "$mirror/backups/" >"$work/log" 2>&1 &&
+        fetch --exclude=/backups/ --include=/thumbs/.immich --exclude='/thumbs/*' --include=/encoded-video/.immich \
+            --include='/encoded-video/**/' --include='/encoded-video/**-MP.mp4' --exclude='/encoded-video/**' \
+            rsync://peer/photos/ "$mirror/" >>"$work/log" 2>&1
+    result=$?
+    # A complete file belongs to root from now on: the next copy can replace it, but not change it.
+    find "$mirror" -name .rsync-partial -prune -o -type f -user stunnel -exec chown root:root {} + -exec chmod 0444 {} +
+    [ "$result" = 0 ] || { echo "the copy from $KLOKAST_PEER stopped (rsync $result): $(native)"; return 1; }
+    find "$mirror" -name .rsync-partial -prune -exec rm -rf {} +
+    date="$(date -u +%Y-%m-%d)"
+    # The data must be on the disk before a complete copy has a name for it.
+    rm -rf "$copies/new" "$copies/old" && sync
+    cp -al "$mirror" "$copies/new" 2>"$work/log" || { echo "cannot make the copy of $date: $(tail -n 3 "$work/log")"; return 1; }
+    if [ -z "$(newest_dump new)" ]; then
+        echo "$KLOKAST_PEER has no database dump yet; Immich makes one each day at 02:00 UTC"
+        return 1
+    fi
+    [ ! -d "$copies/$date" ] || mv "$copies/$date" "$copies/old"
+    mv "$copies/new" "$copies/$date" && rm -rf "$copies/old" && sync
+}
+
+# Print each date to delete. Kept: the newest 7 dates, the first date of each of the last 5 weeks, and the first
+# date of this month and of the 12 months before it.
+expired() {
+    dates | while IFS= read -r date; do
+        echo "$date $(($(date -u -d "$date 00:00:00" +%s) / day))"
+    done | awk '{
+        date[NR] = $1; week[NR] = int(($2 + 3) / 7); month[NR] = substr($1, 1, 7)
+    } END {
+        for (i = 1; i <= NR; i++) {
+            keep = i <= 7
+            if (week[i] != week[i + 1] && ++weeks <= 5) keep = 1
+            if (month[i] != month[i + 1] && ++months <= 13) keep = 1
+            if (!keep) print date[i]
+        }
+    }'
+}
+
+# Load the newest dump into an empty database, and compare each original with its checksum there. This is the
+# restore, without its last step. Print the result; fail when a file is missing or damaged.
+check() {
+    date="$(dates | head -n 1)"
+    before="$(dates | sed -n 2p)"
+    dump="$(newest_dump "$date")"
+    load_dump "$dump" "$data/backup/check" || { stop_container postgres; rm -rf "$data/backup/check"; return 1; }
+    "$podman" exec postgres psql --username=postgres --dbname=immich --no-psqlrc --tuples-only --no-align --command \
+        "SELECT encode(checksum, 'hex') || '  ' || substr(\"originalPath\", 7) FROM asset
+         WHERE NOT \"isExternal\" AND \"originalPath\" LIKE '/data/%' AND position(chr(10) in \"originalPath\") = 0" \
+        >"$work/list" 2>"$work/log"
+    result=$?
+    stop_container postgres
+    rm -rf "$data/backup/check"
+    [ "$result" = 0 ] || { echo "cannot read the list of photos in $(basename "$dump"): $(tail -n 3 "$work/log")"; return 1; }
+    (cd "$copies/$date" && sha1sum -c "$work/list" 2>/dev/null) | sed -n 's/: FAILED$//p' >"$work/bad"
+    # A person can delete a photo between the dump and the copy. The copy of the day before then has it.
+    bad=0
+    while IFS= read -r path; do
+        if [ ! -e "$copies/$date/$path" ] && [ -n "$before" ] && [ -e "$copies/$before/$path" ]; then continue; fi
+        bad=$((bad + 1))
+        [ "$bad" -gt 5 ] || echo "missing or damaged: $path"
+    done <"$work/bad"
+    echo "$(wc -l <"$work/list") originals in the database of $date, $bad missing or damaged"
+    [ "$bad" = 0 ]
+}
+
+# record NAME TEXT: replace a file that the operation `health` reads.
+record() {
+    printf '%s\n' "$2" >"$state/$1.new" && chmod 0644 "$state/$1.new" && mv "$state/$1.new" "$state/$1"
+}
+
+age() {
+    echo $(($(date +%s) - $(sed -n 1p "$state/$1" 2>/dev/null || echo 0)))
+}
+
+cycle() {
+    record running "$(date +%s)"
+    if reason="$(copy)"; then
+        for old in $(expired); do rm -rf "${copies:?}/$old"; done
+        newest="$(dates | head -n 1)"
+        record complete "$(date +%s)
+$(find "$copies/$newest" -type f | wc -l) files, $(du -sm "$copies/$newest" | cut -f 1) MiB
+$(dates | wc -l) copies, the oldest of $(dates | tail -n 1)
+$(stat -c %Y "$(newest_dump "$newest")")"
+        rm -f "$state/error"
+        if [ ! -s "$state/check" ] || [ "$(age check)" -gt "$check_interval" ] || [ "$(sed -n 2p "$state/check")" != good ]; then
+            verdict=good
+            lines=1
+            text="$(check 2>&1)" || { verdict=bad; lines=8; }
+            record check "$(date +%s)
+$verdict
+$(echo "$text" | tail -n "$lines")"
+        fi
+    else
+        record error "$(date -u '+%Y-%m-%d %H:%M UTC'): $reason"
+    fi
+    rm -f "$state/running"
+}
+
+keep() {
+    rm -f "$state/running"
+    exec 3<>"$work/queue"
+    # A VM that was off at 03:00 does not wait for the next night.
+    if [ -s "$tls/peer.pem" ] && [ "$(age complete)" -gt "$day" ]; then cycle; fi
+    while :; do
+        now="$(date +%s)"
+        read -r -t $(((now - hour) / day * day + day + hour - now)) _ <&3
+        cycle
+    done
+}
+
+case "${1:-}" in
+    serve|keep) "$1" ;;
+    *) echo 'usage: backup serve|keep' >&2; exit 2 ;;
+esac

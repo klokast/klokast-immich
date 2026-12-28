@@ -1,0 +1,102 @@
+#!/bin/sh
+# library start: start Immich on the active box; first restore the library when this disk has only a backup.
+# library restores: succeed when `start` has to restore. library retire: make the library of a box that is
+# now passive the first copy of its backup. library stop: stop the containers. All as root.
+set -u
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+. /usr/local/libexec/immich/common
+
+restores() {
+    [ ! -d "$database" ] && [ -n "$(dates)" ]
+}
+
+# The newest copy with a database dump. The copy that `retire` makes can have none.
+restorable() {
+    for date in $(dates); do
+        if [ -n "$(newest_dump "$date")" ]; then echo "$date"; return; fi
+    done
+}
+
+# The database comes into its place before the photos: a start after a power cut sees how far this came.
+restore() {
+    date="$(restorable)"
+    if [ -z "$date" ]; then echo "No copy has a database dump: $(dates | tr '\n' ' ')"; return 1; fi
+    dump="$(newest_dump "$date")"
+    if [ -d "$photos" ]; then echo "This disk has photos without a database in $photos; nothing was restored"; return 1; fi
+    echo "Restoring the library from the copy of $date"
+    rm -rf "$photos.new" "$database.new"
+    # The originals stay files of root that Immich can only read, link and remove: the copies share them.
+    cp -al "$copies/$date" "$photos.new" || return 1
+    find "$photos.new" -type d -exec chown "$(account $server):$(account $server)" {} + || return 1
+    # Immich writes its marker in each folder at each start, so each marker becomes its own file.
+    find "$photos.new" -type f -name .immich | while IFS= read -r marker; do
+        rm "$marker" && echo restored >"$marker" && chown "$(account $server):$(account $server)" "$marker" || exit 1
+    done || return 1
+    load_dump "$dump" "$database.new" || return 1
+    stop_container postgres && sync && mv "$database.new" "$database" && sync || return 1
+}
+
+start() {
+    if restores; then restore || return 1; fi
+    if [ -d "$photos.new" ] && [ ! -d "$photos" ]; then
+        # The mirror goes: this box makes no copies now. Its complete copies stay.
+        mv "$photos.new" "$photos" && rm -rf "$mirror" && sync || return 1
+    fi
+    directory $server 0700 "$photos"
+    directory $learning 0700 "$data/models"
+    start_database "$database" || return 1
+    container valkey $valkey --network=none --volume "$run/valkey:/run/valkey" \
+        localhost/valkey:sealed valkey-server --port 0 --unixsocket /run/valkey/valkey.sock --unixsocketperm 777 \
+        --save '' --appendonly no || return 1
+    if [ "$KLOKAST_FEATURE_MACHINE_LEARNING" = true ]; then
+        container machine-learning $learning --network=host --volume "$data/models:/cache" \
+            --env IMMICH_HOST=127.0.0.1 localhost/machine-learning:sealed || return 1
+    fi
+    ready postgres database_ready || return 1
+    # The address of tailscale0 is not known yet: the filter lets 2283 in only from tailscale0.
+    container server $server --network=host \
+        --volume "$photos:/data" --volume "$run/postgres:/run/postgresql" --volume "$run/valkey:/run/valkey" \
+        --env 'DB_URL=postgresql://postgres@localhost/immich?host=/run/postgresql' --env REDIS_SOCKET=/run/valkey/valkey.sock \
+        --env IMMICH_TRUSTED_PROXIES=127.0.0.1 --env IMMICH_CONFIG_NEW_VERSION_CHECK_ENABLED=false \
+        --env "IMMICH_CONFIG_MACHINE_LEARNING_ENABLED=$KLOKAST_FEATURE_MACHINE_LEARNING" \
+        --env IMMICH_CONFIG_MACHINE_LEARNING_URLS=http://127.0.0.1:3003 localhost/server:sealed || return 1
+    ready server wget -q -T 5 -O - http://127.0.0.1:2283/api/server/ping
+}
+
+stop() {
+    # The database stops last, when no other container uses it.
+    failed=0
+    for name in server machine-learning valkey postgres; do
+        stop_container "$name" || failed=1
+    done
+    return "$failed"
+}
+
+# This box was active and is now passive. Its photos become a complete copy, so nothing that the other box
+# never got is lost, and the next copy fetches only what is new. The database stays in `previous`.
+retire() {
+    rm -rf "$data/previous/photos"
+    [ -d "$photos" ] || return 0
+    date="$(date -u +%Y-%m-%d)"
+    echo "Keeping the library of this box as the copy of $date"
+    # The same files as in a copy of `backup`: without the previews and the encoded videos.
+    for folder in thumbs encoded-video; do
+        [ ! -d "$photos/$folder" ] || find "$photos/$folder" -type f ! -name .immich ! -name '*-MP.mp4' -exec rm -f {} + || return 1
+    done
+    find "$photos" -type f -exec chown root:root {} + -exec chmod 0444 {} + || return 1
+    rm -rf "$mirror" "$copies/new" && cp -al "$photos" "$mirror" && cp -al "$photos" "$copies/new" || return 1
+    find "$mirror" -type d -exec chown stunnel:stunnel {} + || return 1
+    rm -rf "${copies:?}/$date" && mv "$copies/new" "$copies/$date" || return 1
+    # After a power cut between the two moves, `previous` has the database already.
+    if [ -d "$database" ]; then
+        rm -rf "$data/previous" && mkdir "$data/previous" && mv "$database" "$data/previous/database" || return 1
+    fi
+    # Only a complete library has the name `photos`, so a power cut cannot make a copy of a part of it.
+    mkdir -p "$data/previous" && mv "$photos" "$data/previous/photos" && sync && rm -rf "$data/previous/photos"
+}
+
+case "${1:-}" in
+    start|stop|restores|retire) "$1" ;;
+    *) echo 'usage: library start|stop|restores|retire' >&2; exit 2 ;;
+esac

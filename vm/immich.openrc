@@ -1,16 +1,7 @@
 #!/sbin/openrc-run
-description="Immich: its server, machine learning, PostgreSQL and Valkey, in rootless containers"
+description="Immich on the active box, and its backup on the passive box"
 
-podman=/usr/local/bin/klokast-podman
-run=/run/immich
-# The user of each container. User N of a container is the account 99999+N of the VM. These numbers never
-# change: they own the files of the data disk.
-postgres=999
-valkey=998
-server=1000
-learning=1001
-# The database upgrade of a new Immich version can take minutes.
-deadline=480
+libexec=/usr/local/libexec/immich
 
 depend() {
     need klokast-storage klokast-containers
@@ -18,65 +9,32 @@ depend() {
     before klokast-network
 }
 
-# account USER: the account of the VM for this container user.
-account() {
-    echo $((99999 + $1))
-}
-
-# directory USER MODE PATH: a directory that only this container user can open.
-directory() {
-    install -d -o "$(account "$1")" -g "$(account "$1")" -m "$2" "$3"
-}
-
-# container NAME USER [OPTION]... IMAGE [ARGUMENT]...: start a container of the sealed image store.
-container() {
-    name="$1"
+# start_daemon NAME USER PROGRAM [ARGUMENT]...: a daemon that stops in its first 3 seconds fails the
+# start, and thus the image qualification; the console then shows its text.
+start_daemon() {
+    daemon="$1"
     user="$2"
-    shift 2
-    ebegin "Starting $name"
-    # Podman restarts a container that stops with an error, as the compose file of Immich asks.
-    "$podman" run --detach --replace --name "$name" --pull=never --user "$user:$user" \
-        --read-only --cap-drop=all --security-opt=no-new-privileges --no-healthcheck \
-        --restart=on-failure --env HOME=/tmp "$@" >/dev/null
-    eend $?
-}
-
-# ready NAME COMMAND...: wait until COMMAND succeeds. A container that stopped 3 times does not become ready.
-ready() {
-    name="$1"
-    shift
-    ebegin "Waiting for $name"
-    waited=0
-    until "$@" >/dev/null 2>&1; do
-        restarts="$("$podman" inspect --format '{{.RestartCount}}' "$name")" || restarts=3
-        if [ "$restarts" -ge 3 ] || [ "$waited" -ge "$deadline" ]; then
-            eend 1 "$name is not ready after $waited seconds and $restarts restarts. Its last lines:"
-            "$podman" logs --tail 40 "$name" >&2
-            return 1
-        fi
-        sleep 2
-        waited=$((waited + 2))
-    done
-    eend 0
-}
-
-# During the first start, a temporary PostgreSQL server uses the same socket. Process 1 is then a shell.
-database_ready() {
-    # The container expands this text.
-    # shellcheck disable=SC2016
-    "$podman" exec postgres sh -c '[ "$(cat /proc/1/comm)" = postgres ] && pg_isready --quiet --username=postgres --dbname=immich'
-}
-
-web_ready() {
-    wget -q -T 5 -O - http://127.0.0.1:2283/api/server/ping
+    program="$3"
+    shift 3
+    ebegin "Starting $daemon"
+    install -o "$user" -m 0644 /dev/null "$work/$daemon.log"
+    start-stop-daemon --start --background --wait 3000 --make-pidfile --pidfile "$work/$daemon.pid" \
+        --stdout "$work/$daemon.log" --stderr "$work/$daemon.log" --user "$user" --exec "$program" -- "$@"
+    result=$?
+    [ "$result" = 0 ] || cat "$work/$daemon.log" >&2
+    eend "$result"
 }
 
 start() {
-    . /etc/klokast-app.conf
-    if [ -z "${KLOKAST_DATA_DIR:-}" ]; then
+    . "$libexec/common"
+    if [ -z "$KLOKAST_DATA_DIR" ]; then
         eerror "The VM has no data disk: KLOKAST_DATA_DIR is empty"
         return 1
     fi
+    case "$KLOKAST_ROLE" in
+        active|passive) ;;
+        *) eerror "The VM has no role: KLOKAST_ROLE is '$KLOKAST_ROLE'"; return 1 ;;
+    esac
     case "${KLOKAST_FEATURE_MACHINE_LEARNING:-}" in
         true|false) ;;
         *) eerror "The parameter machine-learning is not true or false: '${KLOKAST_FEATURE_MACHINE_LEARNING:-}'"; return 1 ;;
@@ -89,41 +47,56 @@ start() {
     install -d -o root -g containers -m 0750 "$run"
     directory $postgres 0755 "$run/postgres"
     directory $valkey 0755 "$run/valkey"
-    directory $postgres 0700 "$KLOKAST_DATA_DIR/database"
-    directory $server 0700 "$KLOKAST_DATA_DIR/photos"
-    directory $learning 0700 "$KLOKAST_DATA_DIR/models"
-
-    # The database has no network. Its socket needs no password: only the server has the socket.
-    container postgres $postgres --network=none --shm-size=256m --tmpfs /etc/postgresql:mode=1777 \
-        --volume "$KLOKAST_DATA_DIR/database:/var/lib/postgresql" --volume "$run/postgres:/run/postgresql" \
-        --env POSTGRES_USER=postgres --env POSTGRES_DB=immich --env POSTGRES_HOST_AUTH_METHOD=trust \
-        localhost/postgres:sealed postgres -c config_file=/etc/postgresql/postgresql.conf -c listen_addresses= || return 1
-    container valkey $valkey --network=none --volume "$run/valkey:/run/valkey" \
-        localhost/valkey:sealed valkey-server --port 0 --unixsocket /run/valkey/valkey.sock --unixsocketperm 777 \
-        --save '' --appendonly no || return 1
-    if [ "$KLOKAST_FEATURE_MACHINE_LEARNING" = true ]; then
-        container machine-learning $learning --network=host --volume "$KLOKAST_DATA_DIR/models:/cache" \
-            --env IMMICH_HOST=127.0.0.1 localhost/machine-learning:sealed || return 1
+    install -d -m 0755 "$work" "$data/backup" "$state"
+    install -d -o stunnel -g stunnel -m 0700 "$work/stunnel" "$tls"
+    install -d -m 0700 "$copies"
+    if [ ! -s "$tls/cert.pem" ]; then
+        ebegin "Making the key for the copy between the boxes"
+        (umask 077 && openssl req -x509 -newkey ML-DSA-87 -noenc -days 36500 -subj "/CN=$KLOKAST_HOSTNAME" \
+            -keyout "$tls/key.pem" -out "$tls/cert.new" 2>&1) >"$work/key.log" || { cat "$work/key.log" >&2; eend 1; return 1; }
+        chown stunnel:stunnel "$tls/key.pem" "$tls/cert.new" && mv "$tls/cert.new" "$tls/cert.pem"
+        eend $? || return 1
     fi
-    ready postgres database_ready || return 1
-    # The address of tailscale0 is not known yet: the filter lets 2283 in only from tailscale0.
-    container server $server --network=host \
-        --volume "$KLOKAST_DATA_DIR/photos:/data" --volume "$run/postgres:/run/postgresql" --volume "$run/valkey:/run/valkey" \
-        --env 'DB_URL=postgresql://postgres@localhost/immich?host=/run/postgresql' --env REDIS_SOCKET=/run/valkey/valkey.sock \
-        --env IMMICH_TRUSTED_PROXIES=127.0.0.1 --env IMMICH_CONFIG_NEW_VERSION_CHECK_ENABLED=false \
-        --env "IMMICH_CONFIG_MACHINE_LEARNING_ENABLED=$KLOKAST_FEATURE_MACHINE_LEARNING" \
-        --env IMMICH_CONFIG_MACHINE_LEARNING_URLS=http://127.0.0.1:3003 localhost/server:sealed || return 1
-    ready server web_ready
+    # The operations ask the copy service through this queue.
+    rm -f "$work/queue"
+    mkfifo -m 0600 "$work/queue" && chown stunnel:stunnel "$work/queue" || return 1
+    start_daemon operations stunnel /usr/bin/nc -lk -p 7700 -e "$libexec/operation" || return 1
+    if [ "$KLOKAST_ROLE" = passive ]; then
+        "$libexec/library" retire || return 1
+        start_daemon keep root "$libexec/backup" keep
+        return
+    fi
+    start_daemon serve root "$libexec/backup" serve || return 1
+    if "$libexec/library" restores; then
+        # This can take long, and the VM must join the Tailnet. The operation health shows the progress.
+        start_daemon library root "$libexec/library" start
+        return
+    fi
+    ebegin "Starting Immich"
+    "$libexec/library" start >"$work/library.log" 2>&1
+    result=$?
+    cat "$work/library.log"
+    eend "$result"
 }
 
 stop() {
-    # The database stops last, when no other container uses it.
-    failed=0
-    for name in server machine-learning valkey postgres; do
-        "$podman" container exists "$name" || continue
-        ebegin "Stopping $name"
-        "$podman" stop --time 120 "$name" >/dev/null
-        eend $? || failed=1
+    . "$libexec/common"
+    for daemon in library keep serve operations; do
+        [ -e "$work/$daemon.pid" ] || continue
+        ebegin "Stopping $daemon"
+        # Each daemon has its own session. A shell ends only after its running program, so all get the signal.
+        session="$(cat "$work/$daemon.pid")"
+        pkill -TERM -s "$session"
+        waited=0
+        while pgrep -s "$session" >/dev/null && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        pkill -KILL -s "$session"
+        rm "$work/$daemon.pid"
+        eend $?
     done
-    return "$failed"
+    ebegin "Stopping the containers"
+    "$libexec/library" stop
+    eend $?
 }
