@@ -150,7 +150,8 @@ kk connector add immich ... --box NEW_ACTIVE --box NEW_PASSIVE --set library-siz
 ```
 
 Give the other parameters and the commit as in the first installation. The
-removal stops both VMs, so there are never two libraries. The disks stay.
+removal stops both VMs, so there are never two libraries. The disks stay. If it
+stops before the end, run the same command again before `add`.
 
 - The new active box restores its newest copy: it loads the dump and links the
   photos. `kk app immich health --box NEW_ACTIVE` shows its progress. Then log
