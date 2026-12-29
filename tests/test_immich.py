@@ -401,6 +401,36 @@ class CopyTest(VMTest):
         self.assertIn('there is no complete copy yet', self.operation('health'))
         self.assertFalse(self.operation('health').endswith('ok\n'))
 
+    def wait(self):
+        """The seconds that the service waits after its start, or after the copy of its start."""
+        # `read` ends the service in the place of the wait.
+        return int(self.copy('read() { echo "wait $3"; exit 0; }\nkeep').stdout.split('wait ')[1])
+
+    def test_a_copy_that_loses_the_connection_continues_after_ten_minutes(self):
+        for end in (5, 10, 12, 30, 35):
+            self.rsync('exit %d' % end)
+            self.assertEqual(self.wait(), 600, end)
+            self.assertIn('The copy continues after 10 minutes', self.operation('health'))
+        self.tool('tailscale', 'exit 1')
+        self.assertEqual(self.wait(), 600)
+        self.tool('tailscale', 'echo 100.64.0.9')
+        # A full disk needs a person: the next copy is the copy of the night.
+        self.rsync('exit 11')
+        self.assertEqual(self.copy('cycle; echo "again $again"').stdout, 'again \n')
+        self.assertNotIn('continues', self.state('error'))
+        # The connection is back: the copy is complete, and the next one is the copy of the night.
+        self.rsync()
+        self.assertEqual(self.copy('again=600; cycle; echo "again $again"').stdout, 'again \n')
+        self.assertFalse((self.data / 'backup/state/error').exists())
+
+    def test_a_copy_that_a_stop_of_the_vm_interrupted_continues_at_the_start(self):
+        self.copy()
+        for left, copies in ((), 0), (('running',), 2), (('error',), 2):
+            self.files(*('backup/state/' + name for name in left))
+            self.wait()
+            self.assertEqual(len([call for call in self.calls if call[0] == 'rsync']), copies, left)
+            self.assertFalse((self.data / 'backup/state/running').exists())
+
     def test_an_old_copy_or_a_bad_check_is_a_health_failure(self):
         self.copy()
         now, old = time.time(), time.time() - 4 * 86400

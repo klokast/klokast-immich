@@ -86,9 +86,8 @@ kk app immich certificate --box PASSIVE | kk app immich peer-certificate --box A
 kk app immich backup-now --box PASSIVE
 ```
 
-The first copy of 100 GB takes about 10 hours between two homes. A copy that
-stops continues at its next start. See the result with
-`kk app immich health --box PASSIVE`.
+The first copy of 100 GB takes about 10 hours between two homes. See the result
+with `kk app immich health --box PASSIVE`.
 
 `kk connector remove immich` removes the VMs and keeps the data disks.
 
@@ -107,6 +106,12 @@ Each night Immich writes a dump of its database at 02:00 UTC. The passive box
 starts its copy at 03:00 UTC: first the dumps, then the photos. It fetches only
 what is new.
 
+- Immich on the active box does not need the passive box or the connection
+  between them. When the connection stops, the copy continues after 10 minutes,
+  and again each 10 minutes, until it is complete. It keeps each file that it
+  has, and the received part of a large file. A copy that a stop of the VM
+  interrupted continues when the VM starts. Until a copy is complete, the older
+  copies stay as they are.
 - It keeps the newest 7 copies, the first copy of each of the last 5 weeks, and
   the first copy of this month and of the 12 months before it. Each is a
   complete library in `backup/copies/<date>` on the data disk.

@@ -13,6 +13,9 @@ port=8730
 day=86400
 hour=$((3 * 3600))
 check_interval=$((30 * day))
+# The exit status of a copy that lost its connection, and the pause before the same copy continues.
+cut=75
+pause=600
 
 # stunnel_conf LINE...: a configuration with these lines. `syslog` is valid only before a [section].
 stunnel_conf() {
@@ -74,7 +77,7 @@ copy() {
     # After a start of the VM, the Tailnet connects within seconds.
     waited=0
     until address="$(tailscale ip -4 "$KLOKAST_PEER" 2>"$work/log")" && [ -n "$address" ]; do
-        [ "$waited" -lt 300 ] || { echo "the Tailnet shows no machine $KLOKAST_PEER: $(native)"; return 1; }
+        [ "$waited" -lt 300 ] || { echo "the Tailnet shows no machine $KLOKAST_PEER: $(native)"; return "$cut"; }
         sleep 5
         waited=$((waited + 5))
     done
@@ -92,7 +95,11 @@ copy() {
     result=$?
     # A complete file belongs to root from now on: the next copy can replace it, but not change it.
     find "$mirror" -name .rsync-partial -prune -o -type f -user stunnel -exec chown root:root {} + -exec chmod 0444 {} +
-    [ "$result" = 0 ] || { echo "the copy from $KLOKAST_PEER stopped (rsync $result): $(native)"; return 1; }
+    if [ "$result" != 0 ]; then
+        echo "the copy from $KLOKAST_PEER stopped (rsync $result): $(native)"
+        # No start of the protocol, a socket error, a closed connection, no data for 10 minutes, no connection.
+        case "$result" in 5|10|12|30|35) return "$cut" ;; *) return 1 ;; esac
+    fi
     find "$mirror" -name .rsync-partial -prune -exec rm -rf {} +
     date="$(date -u +%Y-%m-%d)"
     # The data must be on the disk before a complete copy has a name for it.
@@ -160,6 +167,7 @@ age() {
 }
 
 cycle() {
+    again=
     record running "$(date +%s)"
     if reason="$(copy)"; then
         for old in $(expired); do rm -rf "${copies:?}/$old"; done
@@ -178,19 +186,27 @@ $verdict
 $(echo "$text" | tail -n "$lines")"
         fi
     else
+        # Each other fault needs a person.
+        if [ "$?" = "$cut" ]; then
+            again="$pause"
+            reason="$reason. The copy continues after $((pause / 60)) minutes"
+        fi
         record error "$(date -u '+%Y-%m-%d %H:%M UTC'): $reason"
     fi
     rm -f "$state/running"
 }
 
 keep() {
-    rm -f "$state/running"
     exec 3<>"$work/queue"
-    # A VM that was off at 03:00 does not wait for the next night.
-    if [ -s "$tls/peer.pem" ] && [ "$(age complete)" -gt "$day" ]; then cycle; fi
+    again=
+    # A VM that was off at 03:00, or that stopped before the end of a copy, does not wait for the next night.
+    if [ -s "$tls/peer.pem" ] && { [ -e "$state/running" ] || [ -e "$state/error" ] || [ "$(age complete)" -gt "$day" ]; }; then
+        cycle
+    fi
+    rm -f "$state/running"
     while :; do
         now="$(date +%s)"
-        read -r -t $(((now - hour) / day * day + day + hour - now)) _ <&3
+        read -r -t "${again:-$(((now - hour) / day * day + day + hour - now))}" _ <&3
         cycle
     done
 }
