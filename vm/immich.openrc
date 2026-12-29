@@ -40,7 +40,7 @@ start() {
         *) eerror "The parameter machine-learning is not true or false: '${KLOKAST_FEATURE_MACHINE_LEARNING:-}'"; return 1 ;;
     esac
     ebegin "Loading the filter"
-    nft --define gateway="$KLOKAST_GATEWAY" --define server="$(account $server)" --define learning="$(account $learning)" \
+    nft --define gateway="$KLOKAST_GATEWAY" --define tailscale_port="$KLOKAST_TAILSCALE_PORT" --define server="$(account $server)" --define learning="$(account $learning)" \
         --file /etc/immich.nft
     eend $? || return 1
     # Only Podman can enter the directory of the sockets; it gives them to the server only.

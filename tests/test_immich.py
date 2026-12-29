@@ -63,7 +63,7 @@ class VMTest(unittest.TestCase):
         self.settings()
 
     def settings(self, **settings):
-        values = {'KLOKAST_DATA_DIR': self.data, 'KLOKAST_GATEWAY': '192.168.110.1', 'KLOKAST_HOSTNAME': 'boxa-immich',
+        values = {'KLOKAST_DATA_DIR': self.data, 'KLOKAST_GATEWAY': '192.168.110.1', 'KLOKAST_TAILSCALE_PORT': '42006', 'KLOKAST_HOSTNAME': 'boxa-immich',
                   'KLOKAST_ROLE': 'active', 'KLOKAST_PEER': 'boxb-immich', 'KLOKAST_FEATURE_MACHINE_LEARNING': 'true', **settings}
         (self.root / 'klokast-app.conf').write_text(''.join('%s=%s\n' % item for item in values.items()))
 
@@ -201,6 +201,15 @@ class ActiveTest(VMTest):
         # The Platform filters the incoming traffic in its own table: a flush would delete it.
         self.assertEqual(chains, {'output': 'drop'})
         self.assertNotIn('flush ruleset', rules.read_text())
+        # Over IPv6 only neighbor discovery and the Tailscale of root leave: the rest is refused before the rule for TCP 443.
+        lines = [line.strip() for line in rules.read_text().splitlines() if 'accept' in line or 'reject' in line or 'drop' in line]
+        refused = lines.index('oifname "eth0" meta nfproto ipv6 reject with icmpx admin-prohibited')
+        self.assertLess(refused, next(i for i, line in enumerate(lines) if 'tcp dport 443' in line))
+        self.assertEqual([line for line in lines[:refused] if line.startswith('oifname "eth0"')], [
+            'oifname "eth0" icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept',
+            'oifname "eth0" ip6 daddr 2000::/3 udp sport $tailscale_port udp dport { 3478, 41641-41651, 42000-43023 } '
+            'meta skuid "root" accept'])
+        self.assertIn('tailscale_port=42006', call)
 
     def test_the_active_box_serves_the_copy_and_keeps_its_key(self):
         self.assertEqual(self.service().returncode, 0)
