@@ -485,6 +485,11 @@ class CopyTest(VMTest):
         self.files('backup/copies/2026-12-01/upload/b.jpg')
         self.assertEqual(self.check(['2026-12-01', '2026-12-02']).returncode, 0)
 
+    def test_health_shows_the_time_of_the_check_which_can_be_older_than_the_copy(self):
+        self.copy()
+        self.files('backup/state/check', text='1798552440\ngood\n3 originals')
+        self.assertIn('Last check of all photos, made each 30 days, at 2026-12-29 13:54 UTC: 3 originals.', self.operation('health'))
+
     def test_a_request_starts_a_copy(self):
         self.service(KLOKAST_ROLE='passive')
         self.assertTrue(self.operation('backup-now').endswith('ok\n'))

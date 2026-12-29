@@ -75,7 +75,8 @@ health_passive() {
     [ ! -s "$state/running" ] || echo "A copy or a check runs for $(hours_since running) hours."
     if [ -s "$state/error" ]; then echo "The last copy failed: $(cat "$state/error")."; fi
     if [ -s "$state/check" ]; then
-        echo "Last check, $(($(hours_since check) / 24)) days ago: $(sed -n '3,$p' "$state/check")."
+        # A check reads the copy of its time. A newer copy can have more photos.
+        echo "Last check of all photos, made each 30 days, at $(date -u -d "@$(sed -n 1p "$state/check")" '+%Y-%m-%d %H:%M UTC'): $(sed -n '3,$p' "$state/check")."
         [ "$(sed -n 2p "$state/check")" = good ] && [ "$(hours_since check)" -le $((40 * 24)) ] || good=1
     fi
     return "$good"
