@@ -73,6 +73,9 @@ health_passive() {
         good=1
     fi
     [ ! -s "$state/running" ] || echo "A copy or a check runs for $(hours_since running) hours."
+    if [ -s "$state/kept" ]; then
+        echo "Only this box has $(cat "$state/kept"), from the time when it was active. They stay on its disk and are not in Immich."
+    fi
     if [ -s "$state/error" ]; then echo "The last copy failed: $(cat "$state/error")."; fi
     if [ -s "$state/check" ]; then
         # A check reads the copy of its time. A newer copy can have more photos.

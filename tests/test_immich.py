@@ -286,6 +286,39 @@ class RoleTest(VMTest):
         self.assertEqual(self.service(KLOKAST_ROLE='passive').returncode, 0)
         self.assertEqual((os.listdir(self.data / 'previous'), os.listdir(self.data / 'backup/copies')), (['database'], [date]))
 
+    def test_the_first_copy_after_a_change_keeps_the_photos_that_only_this_box_had(self):
+        # Three originals: the other box has one with the same time, one with another time, and not the third.
+        self.files('photos/upload/both.jpg', 'photos/library/again.jpg', 'photos/thumbs/.immich', 'photos/encoded-video/u/b-MP.mp4',
+                   'photos/backups/immich-db-backup-1.sql.gz', 'database/PG_VERSION', 'backup/tls/peer.pem')
+        self.files('photos/upload/only-here.jpg', text='only here')
+        source = self.root / 'source'
+        for name in ('upload/both.jpg', 'library/again.jpg', 'encoded-video/u/b-MP.mp4'):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.data / 'photos' / name, source / name)
+        os.utime(source / 'library/again.jpg', (1, 1))
+        self.dump('../source')
+        # The real rsync with the options of the program: only the address becomes a local directory.
+        self.tool('rsync', 'n=$#; while [ $n -gt 0 ]; do a=$1; shift; case "$a" in rsync://*) a=%s/${a#rsync://peer/photos/} ;; esac; '
+                  'set -- "$@" "$a"; n=$((n - 1)); done; exec %s "$@"' % (source, shutil.which('rsync')))
+        self.assertEqual(self.service(KLOKAST_ROLE='passive').returncode, 0)
+        self.function('backup', 'cycle')
+        self.assertFalse((self.data / 'backup/state/error').exists())
+        originals = lambda: {p.name for p in (self.data / 'backup/kept').rglob('*') if p.is_file()}
+        self.assertEqual(originals(), {'only-here.jpg'})
+        self.assertFalse([p for p in (self.data / 'backup/copies').rglob('only-here.jpg')])
+        self.assertRegex(self.operation('health'), 'Only this box has 1 files, [01] MiB')
+        # The next nights change nothing, and neither does a second change of the roles.
+        self.function('backup', 'cycle')
+        self.files('photos/upload/both.jpg')
+        self.assertEqual(self.service(KLOKAST_ROLE='passive').returncode, 0)
+        self.function('backup', 'cycle')
+        self.assertEqual(originals(), {'only-here.jpg'})
+        # When the other box has the photo at last, nothing is left to keep.
+        (source / 'upload/only-here.jpg').write_text('only here')
+        self.function('backup', 'cycle')
+        self.assertEqual(os.listdir(self.data / 'backup/kept'), [])
+        self.assertNotIn('Only this box', self.operation('health'))
+
     def copies(self):
         for date in ('2026-12-01', '2026-12-02'):
             self.files('backup/copies/%s/upload/%s.jpg' % (date, date), 'backup/copies/%s/library/.immich' % date)

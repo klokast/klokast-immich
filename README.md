@@ -158,8 +158,11 @@ stops before the end, run the same command again before `add`.
   in as administrator, and under **Administration** > **Job Queues** start
   **Generate Thumbnails** and **Transcode videos** with **All**.
 - A box that was active and is now passive keeps its library as a complete copy
-  of that day, and its last database in `previous`. If photos came in after the
-  last copy, they are in this copy only.
+  of that day, and its last database in `previous`. The next
+  copy of the same day replaces this copy. Photos that came in after the last
+  copy, and that the other box thus never got, stay in `backup/kept` on the data
+  disk, and `health` shows their number. No copy deletes them. There is no
+  operation yet to read them or to put them back into Immich.
 - To use a new passive box, give the certificates again as in the installation.
 - Each phone needs the new server address.
 

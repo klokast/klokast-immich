@@ -157,6 +157,22 @@ check() {
     [ "$bad" = 0 ]
 }
 
+# After a change of the roles, delete each kept original that the copy DATE has too. The rest was only on this box.
+settle() {
+    for old in "$kept"/*/; do
+        [ -d "$old" ] || continue
+        # The inner shell expands this text.
+        # shellcheck disable=SC2016
+        (cd "$old" && find . -type f -exec sh -c 'copy=$1; shift
+            for file; do
+                if [ "$file" -ef "$copy/$file" ] || cmp -s "$file" "$copy/$file"; then rm -f "$file"; fi
+            done' sh "$copies/$1" {} +)
+        find "$old" -depth -type d -exec rmdir {} + 2>/dev/null
+    done
+    count="$(find "$kept" -type f 2>/dev/null | wc -l)"
+    if [ "$count" -gt 0 ]; then record kept "$count files, $(du -sm "$kept" | cut -f 1) MiB"; else rm -f "$state/kept"; fi
+}
+
 # record NAME TEXT: replace a file that the operation `health` reads.
 record() {
     printf '%s\n' "$2" >"$state/$1.new" && chmod 0644 "$state/$1.new" && mv "$state/$1.new" "$state/$1"
@@ -172,6 +188,7 @@ cycle() {
     if reason="$(copy)"; then
         for old in $(expired); do rm -rf "${copies:?}/$old"; done
         newest="$(dates | head -n 1)"
+        settle "$newest"
         record complete "$(date +%s)
 $(find "$copies/$newest" -type f | wc -l) files, $(du -sm "$copies/$newest" | cut -f 1) MiB
 $(dates | wc -l) copies, the oldest of $(dates | tail -n 1)

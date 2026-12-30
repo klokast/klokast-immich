@@ -73,8 +73,9 @@ stop() {
     return "$failed"
 }
 
-# This box was active and is now passive. Its photos become a complete copy, so nothing that the other box
-# never got is lost, and the next copy fetches only what is new. The database stays in `previous`.
+# This box was active and is now passive. Its photos become a complete copy, so the next copy fetches only what
+# is new. The next copy of the same day replaces it, so `kept` holds what the other box never got. The database
+# stays in `previous`.
 retire() {
     rm -rf "$data/previous/photos"
     [ -d "$photos" ] || return 0
@@ -85,6 +86,8 @@ retire() {
         [ ! -d "$photos/$folder" ] || find "$photos/$folder" -type f ! -name .immich ! -name '*-MP.mp4' -exec rm -f {} + || return 1
     done
     find "$photos" -type f -exec chown root:root {} + -exec chmod 0444 {} + || return 1
+    mkdir -p "$kept" && rm -rf "$kept/new" && cp -al "$photos" "$kept/new" && rm -rf "$kept/new/backups" &&
+        find "$kept/new" -type f -name .immich -exec rm -f {} + && mv "$kept/new" "$kept/$date-$$" || return 1
     rm -rf "$mirror" "$copies/new" && cp -al "$photos" "$mirror" && cp -al "$photos" "$copies/new" || return 1
     find "$mirror" -type d -exec chown stunnel:stunnel {} + || return 1
     rm -rf "${copies:?}/$date" && mv "$copies/new" "$copies/$date" || return 1

@@ -13,6 +13,8 @@ photos="$data/photos"
 database="$data/database"
 mirror="$data/backup/mirror"
 copies="$data/backup/copies"
+# The originals of a box that was active, until a complete copy of the new active box has them too.
+kept="$data/backup/kept"
 state="$data/backup/state"
 tls="$data/backup/tls"
 # The user of each container. User N of a container is the account 99999+N of the VM. These numbers never
